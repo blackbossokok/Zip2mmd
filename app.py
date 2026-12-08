@@ -22,6 +22,7 @@ import tempfile
 import subprocess
 import threading
 import concurrent.futures
+from collections import OrderedDict
 from flask import Flask, send_file, send_from_directory, jsonify, request, abort, Response
 from urllib.parse import urlsplit
 
@@ -31,7 +32,7 @@ app = Flask(__name__)
 # 防止本机其它程序随便调 /api/fs/move、/api/cover/delete 这类破坏性接口。
 # 只读的 GET（贴图/封面/下载）不校验，否则 <img src> 这类请求带不上 token。
 API_TOKEN = secrets.token_hex(9)
-APP_VERSION = "1.0.3"
+APP_VERSION = "1.0.4"
 # 实际监听端口在 main 里确定后写入。用于生成「每实例唯一」的窗口标题和浏览器 profile，
 # 这样多开时每个进程只盯自己的窗口，关一个不会连累其它实例。
 APP_PORT = 5678
@@ -206,8 +207,23 @@ _sfx_cache = {}
 _sfx_lock = threading.Lock()
 _thumb_lock = threading.Lock()
 _cfg_lock = threading.Lock()
-_list_cache = {}
+# 目录列表缓存：LRU，按最近使用淘汰。机械盘上每次 list_archive 都要跑一次 7z，
+# 之前是「超过 64 条整表清空」，命中率会周期性归零，改成逐条淘汰。
+_list_cache = OrderedDict()
+_LIST_CACHE_MAX = 64
 _list_lock = threading.Lock()
+# 同一个包内文件被并发请求时（模型 + 多张同贴图）只解压一次，其余等结果
+_inflight = {}
+_inflight_lock = threading.Lock()
+# 7z 并发闸门：机械盘同时跑多个 7z 会随机寻道 + 被杀软逐个扫描，越并发越慢。
+# 前台/后台分开：后台（封面索引、加密预热）最多 2 个，前台 2 个，
+# 这样后台任务再忙也堵不住界面请求。
+_7z_gate = threading.BoundedSemaphore(2)
+_7z_bg_gate = threading.BoundedSemaphore(2)
+_tls = threading.local()
+# 解压缓存回收节流：最多每 10 分钟检查一次，且放到后台线程做，不拖慢响应
+_prune_lock = threading.Lock()
+_last_prune = [time.time()]
 _enc_cache = {}
 _enc_lock = threading.Lock()
 _prewarming = False
@@ -322,6 +338,7 @@ def prewarm_encryption(watch_dirs):
     if _prewarming:
         return
     _prewarming = True
+    _tls.bg = True          # 走后台闸门，不跟界面请求抢 7z 名额
     try:
         # 复用最近一次 build_meta 的快照，避免这里再全库扫描一次
         with _enc_poll_lock:
@@ -342,6 +359,7 @@ def prewarm_encryption(watch_dirs):
         if changed:
             save_enc_cache()
     finally:
+        _tls.bg = False
         _prewarming = False
 
 
@@ -461,6 +479,18 @@ def prune_extract_cache(limit_bytes=2 * 1024 ** 3, max_remove=40):
         shutil.rmtree(p, ignore_errors=True)
 
 
+def _maybe_prune_extract(min_interval=600):
+    """解压缓存超过 2GB 时在后台回收一次（最多每 10 分钟检查一次）。
+    之前只在启动时清理，长时间浏览大量模型会一直涨到几个 GB。
+    放后台线程 + 节流，避免每次读文件都扫一遍缓存目录。"""
+    now = time.time()
+    with _prune_lock:
+        if now - _last_prune[0] < min_interval:
+            return
+        _last_prune[0] = now
+    threading.Thread(target=prune_extract_cache, daemon=True).start()
+
+
 def wipe_runtime_cache(include_thumbs=False):
     """退出时清空运行时缓存，返回释放的字节数。
     解压缓存(_cache/x) 和 PMX 导出(_cache/pmx) 是体积大头，删掉下次浏览会按需重建；
@@ -565,9 +595,23 @@ def format_size(size):
     return f"{size / (1024 * 1024 * 1024):.2f} GB"
 
 
-def _run(cmd, timeout=180, cwd=None):
-    return subprocess.run(cmd, capture_output=True, timeout=timeout, cwd=cwd,
-                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+def _run(cmd, timeout=180, cwd=None, gate=True):
+    """跑外部命令（都是 7z）。
+    前台（列目录/单文件解压）和后台（封面索引/加密预热）分开限流：
+    后台最多 2 个、前台 2 个，后台再忙也不会把界面请求堵住。
+    等不到闸门就照常执行 —— 宁可多一点并发，也不能让界面无响应。"""
+    if not gate:
+        return subprocess.run(cmd, capture_output=True, timeout=timeout, cwd=cwd,
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    bg = getattr(_tls, "bg", False)
+    sem = _7z_bg_gate if bg else _7z_gate
+    held = sem.acquire(timeout=30 if bg else 5)
+    try:
+        return subprocess.run(cmd, capture_output=True, timeout=timeout, cwd=cwd,
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    finally:
+        if held:
+            sem.release()
 
 
 def is_under_roots(path, allow_cache=False):
@@ -923,7 +967,8 @@ def build_meta(watch_dirs):
 # ==================== 7z 读取层 ====================
 
 def list_cached(filepath, password=None):
-    """带缓存的目录列表（贴图兜底查找时频繁调用）"""
+    """带缓存的目录列表（贴图兜底查找时频繁调用）。
+    用 LRU 淘汰：旧实现超过 64 条就整表清空，导致后面每次点击都要重新跑 7z。"""
     try:
         st = os.stat(filepath)
         key = (filepath, st.st_mtime, st.st_size, password)
@@ -931,12 +976,14 @@ def list_cached(filepath, password=None):
         key = (filepath, 0, 0, password)
     with _list_lock:
         if key in _list_cache:
+            _list_cache.move_to_end(key)
             return _list_cache[key]
     files = list_archive(filepath, password)
     with _list_lock:
-        if len(_list_cache) > 64:
-            _list_cache.clear()
         _list_cache[key] = files
+        _list_cache.move_to_end(key)
+        while len(_list_cache) > _LIST_CACHE_MAX:
+            _list_cache.popitem(last=False)
     return files
 
 
@@ -1106,10 +1153,32 @@ def read_bytes(filepath, inner_path, password=None):
         with open(direct, "rb") as f:
             return f.read()
 
-    os.makedirs(base, exist_ok=True)
-    p = extract_one(filepath, inner_path, password, dest_dir=base)
-    with open(p, "rb") as f:
-        return f.read()
+    # 同一个包内文件被并发请求时只解一次：后到的请求等前一个的结果，
+    # 避免模型和它引用的多张贴图同时触发同一个 7z 解压。
+    mine = False
+    with _inflight_lock:
+        ev = _inflight.get(key)
+        if ev is None:
+            ev = threading.Event()
+            _inflight[key] = ev
+            mine = True
+    if not mine:
+        ev.wait(300)
+        if os.path.isfile(direct):
+            with open(direct, "rb") as f:
+                return f.read()
+
+    try:
+        os.makedirs(base, exist_ok=True)
+        p = extract_one(filepath, inner_path, password, dest_dir=base)
+        with open(p, "rb") as f:
+            return f.read()
+    finally:
+        with _inflight_lock:
+            if _inflight.get(key) is ev:
+                del _inflight[key]
+        ev.set()
+        _maybe_prune_extract()
 
 
 def extract_all(filepath, password, dest_dir):
@@ -1695,10 +1764,16 @@ def compute_cover_flags():
 
     if todo:
         def _probe(p):
-            paths = archive_paths(p, pw)
-            return p, bool(_pick_cover(paths, names)), paths
+            _tls.bg = True      # 封面索引属于后台任务，走后台闸门
+            try:
+                paths = archive_paths(p, pw)
+                return p, bool(_pick_cover(paths, names)), paths
+            finally:
+                _tls.bg = False
 
-        workers = min(32, max(8, (os.cpu_count() or 4) * 4))
+        # 每个 worker 都会跑一次 7z。机械盘上 32 并发只会互相抢磁头，
+        # 加上杀软逐个扫描，反而比 4 并发更慢，还更吵。
+        workers = min(6, max(4, (os.cpu_count() or 4)))
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
             for p, has, paths in ex.map(_probe, todo):
                 stamp = stamps.get(p, [0, 0])
@@ -1738,6 +1813,14 @@ def warm_cover_index():
 @app.route("/api/covers")
 def api_covers():
     """返回已知封面状态；后台正在预热时立即返回缓存并标记 warming。"""
+    # 首屏 3 秒内就来要封面时，不要在这里同步扫全库（机械盘会卡很久），
+    # 直接把预热踢到后台，先返回已落盘的索引。
+    if not _cover_warm_started:
+        threading.Thread(target=warm_cover_index, daemon=True).start()
+        disk = _cover_index_load()
+        partial = {k.replace("\\", "/"): bool(v[2]) for k, v in disk.items()
+                   if isinstance(v, list) and len(v) >= 3}
+        return jsonify({"map": partial, "scanned": 0, "total": len(partial), "warming": True})
     if not _cover_scan_lock.acquire(blocking=False):
         disk = _cover_index_load()
         partial = {k.replace("\\", "/"): bool(v[2]) for k, v in disk.items()
@@ -3438,13 +3521,17 @@ button:focus, .fbtn:focus, .tgchip:focus, .tagbtn:focus, .tgitem:focus,
 
 /* ---------- 左右铺开：两个原视口并排 ---------- */
 #content.split{display:flex;gap:0}
-.split-pane{flex:1;min-width:0;overflow-y:auto;padding:16px}
-#paneLeft{flex:0 0 46%;border-right:0;background:#fafbff}
+/* 每个窗格自己是一列：列表 + 固定底部的分页条，分页条不跟着列表滚 */
+.split-col{flex:1;min-width:0;min-height:0;display:flex;flex-direction:column;overflow:hidden}
+#paneLeftCol{flex:0 0 46%;background:#fafbff}
+.split-pane{flex:1;min-width:0;min-height:0;overflow-y:auto;padding:16px}
+#paneLeft{border-right:0}
 #paneRight{background:#fff}
+.split-col > .pagerbar{flex:none}
 .split-pane .card.on{border-color:var(--accent);box-shadow:0 0 0 2px var(--accent-soft)}
 .split-drag{width:6px;flex:0 0 6px;cursor:col-resize;background:transparent;position:relative;z-index:5}
 .split-drag::after{content:"";position:absolute;top:0;bottom:0;left:2px;width:2px;background:var(--line)}
-.split-drag:hover::after{background:var(--accent)}
+.split-drag:hover::after,.split-drag.drag::after{background:var(--accent)}
 #paneLeft > .dirbar:first-child{margin-top:0}
 #paneRight .panehd{display:flex;align-items:center;gap:8px;font-size:12.5px;font-weight:650;
   color:var(--text2);padding:0 0 10px;margin-bottom:12px;border-bottom:1px solid var(--line);
@@ -3614,10 +3701,24 @@ body.view-collapsed #viewTab{right:0}
   font-size:11px;line-height:1.1;cursor:pointer;writing-mode:vertical-rl;text-orientation:upright;font-family:inherit}
 .foottab:hover{background:#f0f0f5}
 .foottab.on{background:#eef3ff;border-color:#d9e2ff;color:var(--accent);font-weight:600}
-.footpanes{flex:1;min-width:0;overflow-y:auto;padding:10px 12px}
+.footmain{flex:1;min-width:0;min-height:0;display:flex;flex-direction:column}
+.footpanes{flex:1;min-width:0;min-height:0;overflow-y:auto;padding:10px 12px}
 .footpane{display:none}
 .footpane.on{display:block}
 .footpane.vmdrop{background:#eef3ff;box-shadow:inset 0 0 0 2px var(--accent)}
+/* 面板顶部：模型 / 外部格式切换条 */
+.normtabs{display:flex;align-items:center;gap:5px;flex-wrap:wrap;padding:6px 12px 8px;
+  border-bottom:1px dashed var(--line)}
+.normtabs.hide{display:none}
+.normtab{display:inline-flex;align-items:center;gap:4px;max-width:190px;height:24px;padding:0 7px;
+  border:1px solid var(--line2);border-radius:6px;background:#fff;color:var(--text2);font-size:11.5px;cursor:pointer}
+.normtab:hover{border-color:#c7cdff}
+.normtab.on{background:#eef3ff;border-color:#cfdcff;color:var(--accent);font-weight:600}
+.normtab .n{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.normtab .x{display:none;flex:none;width:14px;height:14px;line-height:13px;text-align:center;
+  border-radius:4px;color:var(--text3);font-size:13px}
+.normtab:hover .x{display:inline-block}
+.normtab .x:hover{background:#ffe9e9;color:var(--red)}
 
 /* 管理面板顶部：音频 + 镜头 同一行，各一个下拉 */
 .vmtop{display:flex;align-items:center;gap:8px;margin-bottom:8px}
@@ -3644,9 +3745,9 @@ body.view-collapsed #viewTab{right:0}
 .vmdd-it:hover .vmdd-x{opacity:1}
 .vmdd-it .vmdd-x:hover{background:#ffefef;color:var(--red)}
 .vmrows{display:flex;flex-direction:column;gap:5px}
-.vmrow{display:grid;grid-template-columns:22px minmax(0,1fr) minmax(0,1fr) 24px 38px 24px;gap:5px;align-items:center}
+.vmrow{display:grid;grid-template-columns:22px minmax(0,1fr) minmax(0,1fr) 38px 24px 24px;gap:5px;align-items:center}
 .vmrow .vmaddmo{font-size:10.5px!important;letter-spacing:-.3px}
-.vmextra{display:grid;grid-template-columns:22px minmax(0,1fr) minmax(0,1fr) 24px 38px 24px;gap:5px;align-items:center}
+.vmextra{display:grid;grid-template-columns:22px minmax(0,1fr) minmax(0,1fr) 38px 24px 24px;gap:5px;align-items:center}
 .vmextra select,.vmextra .vmdd-btn{grid-column:3}
 .vmextra button{grid-column:6}
 .vmrow .idx{font-size:11px;color:var(--text3);text-align:center;font-variant-numeric:tabular-nums}
@@ -3937,9 +4038,12 @@ body.view-collapsed #viewTab{right:0}
       <button class="foottab on" data-foot="normal">常规</button>
       <button class="foottab" data-foot="vm">管理</button>
     </div>
-    <div class="footpanes">
-      <div class="footpane on" id="vFoot"></div>
-      <div class="footpane" id="vmFoot"></div>
+    <div class="footmain">
+      <div class="normtabs hide" id="normTabBar"></div>
+      <div class="footpanes">
+        <div class="footpane on" id="vFoot"></div>
+        <div class="footpane" id="vmFoot"></div>
+      </div>
     </div>
   </div>
 </section>
@@ -3978,7 +4082,8 @@ const S = {
   coverNames:['ZipPreview.png'], coverFolder:'ZipPreview', coverVer:0,
   pwTried:false, searchGlobal:false, selBeforeSearch:null, coverWarming:false, kb:null,
   clip:{items:[], mode:''}, innerMode:false, innerHits:[],
-  dup:null, dupModes:new Set(['name']), qHistory:[], taskCancel:false
+  dup:null, dupModes:new Set(['name']), qHistory:[], taskCancel:false,
+  normTabs:[], normActive:''
 };
 const $ = s => document.querySelector(s);
 const $$ = s => [...document.querySelectorAll(s)];
@@ -4554,25 +4659,21 @@ function renderArchiveList(root){
     h += '</div>';
   }
   h += '</div>';
-  // 主列表：分页条固定在底部；铺开模式的左窗格：跟着列表走
+  // 分页条始终固定：堆叠模式在主列表底部，左右铺开在左窗格底部，都不随内容滚动
   const toMain = (root.id === 'content');
-  if(toMain){
-    const bar = $('#pagerBar');
-    if(bar){
-      bar.innerHTML = pagerHTML(pages, page, size, total);
-      bar.classList.remove('hide');
-      bindPager(bar, pages, size,
-        p=>{ S.page = p; saveUI(); renderArchiveList(); $('#content').scrollTop = 0; },
-        n=>{ S.pageSize = n; S.page = 1; saveUI(); renderArchiveList(); $('#content').scrollTop = 0; });
-    }
-    root.innerHTML = h;
-  }else{
-    h += pagerHTML(pages, page, size, total);
-    root.innerHTML = h;
-    bindPager(root, pages, size,
-      p=>{ S.page = p; saveUI(); renderArchiveList(root); root.scrollTop = 0; },
-      n=>{ S.pageSize = n; S.page = 1; saveUI(); renderArchiveList(root); root.scrollTop = 0; });
+  const bar = toMain ? $('#pagerBar') : (root.id === 'paneLeft' ? $('#pagerLeftBar') : null);
+  const other = toMain ? $('#pagerLeftBar') : (root.id === 'paneLeft' ? $('#pagerBar') : null);
+  if(other) other.classList.add('hide');
+  if(bar){
+    bar.innerHTML = pagerHTML(pages, page, size, total);
+    bar.classList.remove('hide');
+    const rerender = ()=>{ if(toMain){ renderArchiveList(); $('#content').scrollTop = 0; }
+                           else{ renderArchiveList(root); root.scrollTop = 0; } };
+    bindPager(bar, pages, size,
+      p=>{ S.page = p; saveUI(); rerender(); },
+      n=>{ S.pageSize = n; S.page = 1; saveUI(); rerender(); });
   }
+  root.innerHTML = h;
 
   $$all(root, '[data-archive]').forEach(el=>{
     el.setAttribute('draggable', 'true');
@@ -4671,8 +4772,10 @@ function restoreUI(){
 }
 /* ---------- 分页组件（照 MyVedios 的样式和行为） ---------- */
 function hidePagerBar(){
-  const b = document.getElementById('pagerBar');
-  if(b){ b.classList.add('hide'); b.innerHTML = ''; }
+  ['pagerBar','pagerLeftBar'].forEach(id=>{
+    const b = document.getElementById(id);
+    if(b){ b.classList.add('hide'); b.innerHTML = ''; }
+  });
 }
 function pagerHTML(pages, cur, size, total){
   const W = 10;                       // 页码窗口：至少能直接点 10 个
@@ -4696,7 +4799,6 @@ function pagerHTML(pages, cur, size, total){
     ${btn(pages, '»', cur>=pages)}
     <span class="lbl">跳至</span><input class="jump" type="number" min="1" max="${pages}" placeholder="${cur}">
     <span class="lbl">每页</span><input class="psize" type="number" min="1" max="1000" step="1" value="${size}" title="1~1000，回车生效">
-    <span class="lbl">共 ${pages} 页 · ${total} 个</span>
   </div>`;
 }
 function bindPager(root, pages, size, go, sizeSel){
@@ -5107,6 +5209,8 @@ async function openArchive(path){
   const qbox = $('#q');
   if(qbox){ qbox.value = ''; qbox.placeholder = '搜索当前包内文件…'; }
   endGlobalSearch();
+  // 换压缩包后常规面板的旧标签已失效，清掉重新记
+  if(S.cur && S.cur !== path){ S.normTabs = []; S.normActive = ''; }
   S.cur = path; S.curName = a ? a.name : path.split('/').pop();
   // 散文件（模型/图片/音频/VMD 等）：没有包内结构，直接按类型打开，不进「第二层」列表
   if(a && a.is_loose){
@@ -5276,13 +5380,18 @@ function renderSplit(){
 
   // 已存在双窗格就只刷新内容，避免每次点击重建 DOM 造成滚动位置丢失
   let L = $('#paneLeft'), R = $('#paneRight');
-  if(!L || !R){
-    content.innerHTML = `<div class="split-pane" id="paneLeft"></div>
+  if(!L || !R || !$('#paneLeftCol')){
+    content.innerHTML = `<div class="split-col" id="paneLeftCol">
+        <div class="split-pane" id="paneLeft"></div>
+        <div class="pagerbar hide" id="pagerLeftBar"></div>
+      </div>
       <div class="split-drag" id="splitDrag" title="拖动调整左右宽度"></div>
-      <div class="split-pane" id="paneRight"></div>`;
+      <div class="split-col" id="paneRightCol">
+        <div class="split-pane" id="paneRight"></div>
+      </div>`;
     L = $('#paneLeft'); R = $('#paneRight');
-    bindSplitDrag();
   }
+  bindSplitDrag();   // 每次都确认当前 #splitDrag 有监听（DOM 重建后旧监听会失效）
 
   // 左：原压缩包列表视图（原样，含封面卡片 / 分组 / 网格或列表）
   renderArchiveList(L);
@@ -5302,30 +5411,37 @@ function renderSplit(){
   });
 }
 
-let _splitDragBound = false;
 function bindSplitDrag(){
-  if(_splitDragBound) return;
-  _splitDragBound = true;
-  const bar = $('#splitDrag'), L = $('#paneLeft');
+  const bar = $('#splitDrag'), col = $('#paneLeftCol');
+  if(!bar || !col || bar._zipDragBound) return;
+  bar._zipDragBound = true;   // 绑在当前这个 DOM 节点上；重建后新节点会重新绑定
   bar.addEventListener('pointerdown', ev=>{
-    ev.preventDefault(); bar.setPointerCapture(ev.pointerId);
-    const x0 = ev.clientX, w0 = L.getBoundingClientRect().width;
+    ev.preventDefault();
+    try{ bar.setPointerCapture(ev.pointerId); }catch(e){}
+    const x0 = ev.clientX, w0 = col.getBoundingClientRect().width;
     const move = e=>{
-      const w = Math.max(220, Math.min($('#content').clientWidth - 300, w0 + e.clientX - x0));
-      L.style.flex = '0 0 ' + w + 'px';
+      const max = Math.max(220, $('#content').clientWidth - 300);
+      const w = Math.max(220, Math.min(max, w0 + e.clientX - x0));
+      col.style.flex = '0 0 ' + w + 'px';
       try{ localStorage.setItem('zipview.splitw', Math.round(w)); }catch(_){}
       if(typeof resizeGL === 'function') resizeGL();
     };
     const up = ()=>{
+      bar.classList.remove('drag');
+      document.body.classList.remove('resizing');
       bar.removeEventListener('pointermove', move);
       bar.removeEventListener('pointerup', up);
+      bar.removeEventListener('pointercancel', up);
     };
+    bar.classList.add('drag');
+    document.body.classList.add('resizing');
     bar.addEventListener('pointermove', move);
     bar.addEventListener('pointerup', up);
+    bar.addEventListener('pointercancel', up);
   });
   try{
     const w = parseInt(localStorage.getItem('zipview.splitw') || '0', 10);
-    if(w >= 220) L.style.flex = '0 0 ' + w + 'px';
+    if(w >= 220) col.style.flex = '0 0 ' + w + 'px';
   }catch(e){}
 }
 
@@ -5471,10 +5587,13 @@ function onFile(path){
   const f = S.files.find(x=>x.path===path);
   if(!f) return;
   if(f.is_image && f.ext!=='.dds') return openLb(path);
-  // 点击模型：VMD 管理模式下替换第一槽（保留动作/镜头/其他行）；否则普通预览
+  // 点击模型：VMD 管理模式下优先填入空槽，填满后替换现有槽（保留动作/镜头/其他行）；否则普通预览
   if(f.is_3d){
     if(typeof VM !== 'undefined' && VM.on){
-      // 点击模型：只有一个模型时替换第一槽；已有多个时替换最后一个，方便换掉末尾那个
+      /* 有空模型槽（点 + 新增、下拉清空、中间跳行）时，依次填入第一个空槽；
+         所有槽都填满后才恢复旧逻辑：单个模型换首槽，多个换末尾那个，方便换掉末尾。 */
+      const empty = VM.rows.findIndex(r=>!r.modelId);
+      if(empty >= 0) return vmAddModel(f, empty);
       const filled = VM.rows.reduce((a,r,i)=>{ if(r.modelId) a.push(i); return a; }, []);
       return vmAddModel(f, filled.length > 1 ? filled[filled.length-1] : 0);
     }
@@ -5483,7 +5602,8 @@ function onFile(path){
   if(/\.vmd$/i.test(f.name)) return vmAddMotion(f);       // 点击动作 = 只加载进池，不自动绑定
   if(/\.(mp3|wav|ogg|m4a|aac|flac|opus)$/i.test(f.name)) return vmAddAudio(f);
   if(f.is_archive) return openNested(f);   // 包里的压缩包：解出来再看
-  return showNeedApp(f);          // 不能内嵌预览：在右侧预览区给入口，不直接下载
+  // 不能内嵌预览的格式：统一交给 showNeedApp（VMD 下会挂起会话、保留槽位，并切常规视图给打开入口）
+  return showNeedApp(f);
 }
 
 /* 打开压缩包里的压缩包：把它解到缓存里，然后当成普通压缩包浏览 */
@@ -5495,6 +5615,7 @@ async function openNested(f){
   if(r.need_password) return alert('这个嵌套包需要密码，先解压到本地再打开');
   if(r.error) return alert(r.error);
   S.parent = {cur:S.cur, curName:S.curName, files:S.files};   // 记着怎么回去
+  S.normTabs = []; S.normActive = '';
   S.cur = d.path;
   S.curName = f.name;
   S.files = r.files || [];
@@ -5503,12 +5624,167 @@ async function openNested(f){
   renderFiles();
 }
 
+/* ---------- 面板顶部切换条 ----------
+   标签和加载的模型一一对应：VMD 里每个已填模型槽一个标签，普通预览一个模型标签；
+   外部格式固定一个标签，点新的替换它。VMD 槽位满了再点模型替换最后一个（沿用原逻辑）。 */
+function normUpsert(kind, f){
+  // 只记普通预览的模型槽和唯一的外部槽；VMD 模型标签直接从 VM 槽位生成
+  const key = kind === 'model' ? 'model' : 'app';
+  const t = {key, kind, path:f.path, name:f.name, ext:f.ext || '', size:f.size || '',
+             arc:S.cur, pwd:S.pwd};
+  if(!S.normTabs) S.normTabs = [];
+  const i = S.normTabs.findIndex(x=>x.key === key);
+  if(i >= 0) S.normTabs[i] = t; else S.normTabs.push(t);
+  S.normActive = key;
+  renderNormTabs();
+}
+/* 当前该显示的模型标签：VMD 打开时按已填模型槽生成，否则用普通预览记下的那一个 */
+function normModelTabs(){
+  if(typeof VM !== 'undefined' && VM.on){
+    const out = [];
+    VM.rows.forEach((r, i)=>{
+      if(!r.modelId) return;
+      const m = VM.models.find(x=>x.id === r.modelId);
+      if(!m) return;
+      out.push({key:'vm' + m.id, kind:'vmodel', slot:i,
+        path:m.path, name:m.name, arc:m.arc || S.cur,
+        pwd:(m.pwd !== undefined ? m.pwd : S.pwd),
+        ext:(String(m.path || '').match(/\.[^.\\/]+$/) || [''])[0], size:''});
+    });
+    return out;
+  }
+  return (S.normTabs || []).filter(t=>t.kind === 'model');
+}
+let _normFootSeq = 0;
+async function normShowModelInfo(t){
+  // 复用普通预览那一整套常规面板：外部程序/PMXEditor、视角、鼠标、灯光、
+  // 文件信息、贴图缩略图，而不是一个简化版。
+  const seq = ++_normFootSeq;
+  const m = (typeof VM !== 'undefined' && VM.on)
+    ? VM.models.find(x=>x.id === Number(String(t.key).replace(/^vm/,''))) : null;
+  const obj = m && m.obj;
+  let meshes = 0, verts = 0, missing = 0;
+  if(obj) obj.traverse(o=>{
+    if(!o.isMesh) return;
+    meshes++;
+    const p = o.geometry && o.geometry.attributes && o.geometry.attributes.position;
+    if(p) verts += p.count;
+    (Array.isArray(o.material) ? o.material : [o.material]).forEach(mat=>{
+      if(mat && !mat.map) missing++;
+    });
+  });
+  const f = {name:t.name, path:t.path, ext:t.ext || '', size:t.size || '',
+             is_pmx:/\.(pmx|pmd)$/i.test(t.name)};
+  const arc = t.arc || S.cur, pwd = (t.pwd !== undefined ? t.pwd : S.pwd);
+  let files = S.files;
+  // VMD 的模型可能来自别的压缩包，贴图缩略图得按它自己的包去取
+  if(arc && arc !== S.cur){
+    try{
+      const d = await fetch(`/api/list?path=${enc(arc)}&password=${enc(pwd)}`).then(r=>r.json());
+      if(d && !d.error && !d.need_password) files = d.files || [];
+    }catch(e){}
+  }
+  if(seq !== _normFootSeq) return;   // 快速连点标签时丢掉过期结果
+  renderViewFoot(f, {meshes, verts, missing}, obj, {files, arc, pwd});
+}
+function normOpen(key){
+  if(String(key).startsWith('vm')){
+    const t = normModelTabs().find(x=>x.key === key);
+    if(!t) return;
+    S.normActive = key; renderNormTabs();
+    if(typeof VM !== 'undefined' && VM.on) vmSetFootTab('normal');
+    normShowModelInfo(t);
+    return;
+  }
+  const t = (S.normTabs || []).find(x=>x.key === key);
+  if(!t) return;
+  S.normActive = key; renderNormTabs();
+  if(typeof VM !== 'undefined' && VM.on){ vmSetFootTab('normal'); return; }
+  if(key === 'model') loadModel(t.path);
+  else showNeedApp({path:t.path, name:t.name, ext:t.ext, size:t.size});
+}
+function normBlank(){
+  if(OBJ) clearModel();
+  curModelPath = '';
+  _modelInner = '';
+  $('#vTitle').textContent = '3D 视口';
+  $('#vBadge').classList.remove('show');
+  setHint();
+  setNormalFoot('');
+}
+function renderNormTabs(){
+  const bar = $('#normTabBar');
+  if(!bar) return;
+  const tabs = normModelTabs();
+  const app = (S.normTabs || []).find(t=>t.kind === 'app');
+  if(app) tabs.push(app);
+  bar.classList.toggle('hide', !tabs.length);
+  if(!tabs.length){ bar.innerHTML = ''; return; }
+  bar.innerHTML = tabs.map(t=>{
+    const label = (t.kind === 'app' ? '外部 · ' : '模型 · ') + t.name;
+    return `<span class="normtab ${S.normActive === t.key ? 'on':''}" data-nt="${esc(t.key)}"
+      title="${esc(label)}　${esc(t.arc || '')}"><span class="n">${esc(label)}</span>
+      <span class="x" data-ntx="${esc(t.key)}" title="关闭">×</span></span>`;
+  }).join('');
+  $$('#normTabBar [data-nt]').forEach(el=>{
+    el.onclick = ev=>{
+      if(ev.target && ev.target.dataset && ev.target.dataset.ntx) return;
+      normOpen(el.dataset.nt);
+    };
+  });
+  $$('#normTabBar [data-ntx]').forEach(el=>{
+    el.onclick = ev=>{
+      ev.preventDefault(); ev.stopPropagation();
+      const key = el.dataset.ntx, wasActive = S.normActive === key;
+      // 关掉 VMD 模型标签 = 从这一行卸掉模型；关掉后对应标签自然消失
+      if(String(key).startsWith('vm') && typeof VM !== 'undefined' && VM.on){
+        const t = normModelTabs().find(x=>x.key === key);
+        if(t && t.slot != null) vmDelRow(t.slot);
+        if(wasActive) S.normActive = '';
+        renderNormTabs();
+        return;
+      }
+      S.normTabs = (S.normTabs || []).filter(x=>x.key !== key);
+      if(wasActive) S.normActive = '';
+      renderNormTabs();
+      if(!wasActive) return;
+      if(typeof VM !== 'undefined' && VM.on){
+        if(VM.suspended){ vmResume(); vmSetFootTab('vm'); }
+        else{ setNormalFoot(''); vmSetFootTab('normal'); }
+        return;
+      }
+      const next = tabs.find(x=>x.key !== key);
+      if(next) normOpen(next.key); else normBlank();
+    };
+  });
+}
+/* 写常规面板内容；顶部切换条是独立 DOM，不在这里重建 */
+function setNormalFoot(html){
+  const f = $('#vFoot');
+  if(f) f.innerHTML = html || '';
+}
+
 /* 不能预览的格式：在预览区显示文件名 + 「用 XXX 打开」入口 */
 function showNeedApp(f){
-  if(typeof VM !== 'undefined' && VM.on) vmExit();
-  vmSetFootTab('normal');
-  if(OBJ) clearModel();
-  curModelPath = S.cur;
+  // VMD 模式下点开无法内嵌、需要外部程序的格式（.blend/.zprj/文本等）：
+  // 挂起 VMD（暂停播放、槽位/模型全部保留），切到常规视图显示打开外部程序的控件；
+  // 点回「管理」tab 会 vmResume() 原样恢复。除非是真正的普通预览，否则不清槽、不退出。
+  const inVM = (typeof VM !== 'undefined' && VM.on);
+  if(inVM){
+    VM.suspended = true;
+    VM._suspendResume = VM.playing;
+    if(VM.playing) vmStop();
+    vmSetFootTab('normal');
+  }else{
+    vmSetFootTab('normal');
+    if(OBJ) clearModel();
+    curModelPath = S.cur;
+  }
+  // 挂起态下视口里还显示着 VMD 模型，不再用「无法加载」大字盖住视口；
+  // 只在底部常规面板给打开入口。普通预览才写大字提示。
+  const putHint = inVM
+    ? ()=>{ $('#vHint').classList.add('hide'); }
+    : setHint;
   $('#vTitle').textContent = f.name;
   $('#vBadge').classList.remove('show');
   const op = S.openers && S.openers[f.ext];
@@ -5520,16 +5796,17 @@ function showNeedApp(f){
     <div class="k">文件</div><div class="v">${esc(f.name)}</div>
     <div class="k">格式</div><div class="v">${esc(f.ext.replace('.','').toUpperCase())} · ${f.size}</div>
   </div>`;
+  normUpsert('app', f);
   if(op || isText){
-    setHint(isText && !op ? '文本文件' : '这个格式需要外部程序',
+    putHint(isText && !op ? '文本文件' : '这个格式需要外部程序',
             `${esc(f.ext)} · 用 ${esc(nm)} 打开`);
-    $('#vFoot').innerHTML = `<div class="vrow">
+    setNormalFoot(`<div class="vrow">
       <button class="fbtn solid" id="vOpenExt">用 ${esc(nm)} 打开</button>
-      <button class="fbtn" id="vSave">下载</button></div>` + kv;
+      <button class="fbtn" id="vSave">下载</button></div>` + kv);
     $('#vOpenExt').onclick = ()=>openExternal(f);
   }else{
-    setHint('这个格式不能内嵌预览', `${esc(f.ext)} · 在 设置 → 格式关联 里给它配一个程序`);
-    $('#vFoot').innerHTML = `<div class="vrow"><button class="fbtn" id="vSave">下载</button></div>` + kv;
+    putHint('这个格式不能内嵌预览', `${esc(f.ext)} · 在 设置 → 格式关联 里给它配一个程序`);
+    setNormalFoot(`<div class="vrow"><button class="fbtn" id="vSave">下载</button></div>` + kv);
   }
   const sv = $('#vSave');
   if(sv) sv.onclick = ()=>download(f.path);
@@ -5996,7 +6273,8 @@ const VM = {
   models:[], motions:[], audios:[], audioId:null, rows:[vmEmptyRow()],
   camId:null, camMixer:null, camAction:null, camClip:null,
   playing:false, speed:1, volume:1, loop:true, duration:0, time:0,
-  lastTick:0, seekLock:false, barCollapsed:false,
+  lastTick:0, seekLock:false, barCollapsed:true,   // 播放条默认收起：+ 加行/点模型不弹，加载动作或音频才自动展开
+  suspended:false, _suspendResume:false,   // VMD 会话挂起：临时切常规视图看外部程序控件，槽位/模型全部保留
   clipSeq:0
 };
 
@@ -6043,7 +6321,32 @@ function vmSetFootTab(which){
   if(m) m.classList.toggle('on', which === 'vm');
 }
 function bindFootTabs(){
-  $$('#footNav .foottab').forEach(b=> b.onclick = ()=> vmSetFootTab(b.dataset.foot));
+  $$('#footNav .foottab').forEach(b=> b.onclick = ()=>{
+    vmSetFootTab(b.dataset.foot);
+    // 用户主动点「管理」：若会话是因看外部格式挂起的，在这里显式恢复
+    if(b.dataset.foot === 'vm' && typeof VM !== 'undefined' && VM.suspended) vmResume();
+  });
+}
+/* 从挂起态恢复 VMD：槽位/模型/动作从没被清空，只重绘 UI 恢复视口显示与标题 */
+function vmResume(){
+  if(!VM.suspended) return;
+  VM.suspended = false;
+  $('#vTitle').textContent = 'VMD 动作预览';
+  $('#vHint').classList.add('hide');
+  $('#vBadge').classList.remove('show');
+  vmSyncActive();          // 重新显示已排好的模型（挂起时可能临时隐藏过）
+  vmRenderMgr();
+  vmRenderBar();
+  // 恢复挂起前是否在播放：之前在播就接着播，否则保持暂停
+  if(VM._suspendResume){ VM._suspendResume = false; try{ vmPlay(); }catch(e){} }
+}
+/* 任何「往 VMD 加东西」操作的统一入口：挂起态先恢复、未启动先进入。
+   保证从常规视图点模型/动作/音频/镜头时，视图和状态自动回到管理态。 */
+function vmEnsureActive(adopt=true){
+  if(typeof VM === 'undefined') return false;
+  if(VM.suspended){ vmResume(); return true; }
+  if(!VM.on){ vmEnter(adopt); return false; }
+  return true;
 }
 function bindVMDrop(){
   const zones = [document.getElementById('vmFoot'), document.getElementById('canvasWrap')];
@@ -6141,10 +6444,13 @@ function vmExit(){
   vmStop();
   vmClearAll();
   VM.on = false;
+  VM.suspended = false;     // 真正退出 VMD：清掉挂起态
+  VM.barCollapsed = true;   // 退出 VMD 复位：下次进入不自动弹播放条
   $('#vTitle').textContent = '3D 视口';
   const hint = document.querySelector('#vHint .big'); if(hint) hint.textContent = '3D';
   vmSetFootTab('normal');
   vmRenderBar();
+  if(typeof renderNormTabs === 'function') renderNormTabs();
 }
 function vmClearAll(){
   for(const r of VM.rows) vmStopRow(r);
@@ -6421,7 +6727,7 @@ async function vmLoadModelObj(model, done){
 function vmAddModel(f, slot=0){
   if(!initGL()) return;
   if(!/\.(pmx|pmd)$/i.test(f.name)){ toast('VMD 模型请用 PMX / PMD'); return; }
-  if(!VM.on) vmEnter(true);
+  vmEnsureActive(true);
   if(slot < 0) slot = vmAppendIndex('model');
   vmEnsureRow(slot);
   const d = vmDesc(f);
@@ -6436,17 +6742,20 @@ function vmAddModel(f, slot=0){
 function vmAddMotion(f){
   if(!initGL()) return null;
   if(!/\.vmd$/i.test(f.name)){ toast('请选 VMD 动作'); return null; }
+  vmEnsureActive(true);
   const d = vmDesc(f);
   let m = vmFindMotion(d);
   if(!m){ m = Object.assign({id:++_vmId, clips:{}}, d); VM.motions.push(m); }
   vmSetFootTab('vm');
-  vmRenderMgr();
+  VM.barCollapsed = false;   // 加载了动作 → 自动展开播放条
+  vmRenderMgr(); vmRenderBar();
   return m.id;
 }
 
 /* 音频：只进池不自动播放；只有点播放键才随动作同步播放 */
 function vmAddAudio(f){
   if(!/\.(mp3|wav|ogg|m4a|aac|flac|opus)$/i.test(f.name)){ toast('不支持的音频格式'); return; }
+  vmEnsureActive(true);
   const d = vmDesc(f);
   let a = VM.audios.find(x=>x.path===d.path && x.arc===d.arc);
   if(!a){
@@ -6462,7 +6771,8 @@ function vmAddAudio(f){
   // 元数据就绪后先对齐到当前时间轴，避免之后一点播放就从头响。
   vmSeekAudio(VM.time);
   vmSetFootTab('vm');
-  vmRenderMgr();
+  VM.barCollapsed = false;   // 加载了音频 → 自动展开播放条
+  vmRenderMgr(); vmRenderBar();
 }
 function vmApplyAudio(id){
   // 切换音频下拉：暂停所有，只选中，不自动播放
@@ -6519,7 +6829,7 @@ function vmApplyRowMotions(i, done){
   row.motions.forEach((_,j)=>vmApplyArm(i, j, ()=>{ if(--left<=0 && done) done(); }));
 }
 function vmApplyMotionSwitch(i, j, id){
-  if(!VM.on) vmEnter(true);
+  vmEnsureActive(true);
   const row = VM.rows[i], arm = row && row.motions[j]; if(!arm) return;
   /* 目标动作已被别的槽占用 → 交换：那个槽换成当前槽原来的动作（与模型下拉语义一致）。
      目标动作没被占用 → 只改当前槽，正常应用。 */
@@ -6604,7 +6914,7 @@ function vmAttachArm(row, arm, motion, clip, obj){
   markDirty();
 }
 function vmApplyCamera(id, quiet=false){
-  if(!VM.on) vmEnter();
+  vmEnsureActive(false);
   const hadCam = !!VM.camAction;         // 之前是否真有镜头在驱动相机
   if(VM.camMixer){ try{ VM.camMixer.uncacheRoot(CAM); }catch(e){} }
   VM.camMixer = null; VM.camAction = null; VM.camClip = null; VM.camId = id || null;
@@ -6642,6 +6952,9 @@ function vmAttachCameraClip(clip){
   vmUpdateDuration(); vmRenderMgr(); vmRenderBar(); markDirty();
 }
 function vmAddRow(){
+  /* 统一入口：未启动就进入（接管当前预览模型），挂起就恢复。
+     vmEnter(true) 把当前模型接管为第一行，随后补一行空行 = 本次的 +。 */
+  vmEnsureActive(true);
   vmEnsureRow(VM.rows.length);
   vmRenderMgr();
 }
@@ -6820,9 +7133,9 @@ function vmRenderBar(){
     tab.textContent = VM.barCollapsed ? '▴' : '▾';
     tab.onclick = ()=>{ VM.barCollapsed = !VM.barCollapsed; vmRenderBar(); };
   }
-  bar.classList.toggle('on', VM.on);
-  bar.classList.toggle('hide', VM.on && VM.barCollapsed);
-  if(!VM.on || VM.barCollapsed) return;
+  bar.classList.toggle('on', VM.on && !VM.suspended);
+  bar.classList.toggle('hide', VM.on && !VM.suspended && VM.barCollapsed);
+  if(!VM.on || VM.suspended || VM.barCollapsed) return;
   const seekVal = VM.duration ? Math.round(VM.time / VM.duration * 1000) : 0;
   bar.innerHTML = `<button class="vmplay" id="vmPlayBtn">${VM.playing?'⏸':'▶'}</button>
      <input type="range" data-vmseek min="0" max="1000" value="${seekVal}" ${VM.duration?'':'disabled'}>
@@ -6968,8 +7281,8 @@ function vmRenderMgr(){
       <span class="idx">${i+1}</span>
       ${vmDDButton('model', i, vmDDPoolName(VM.models, r.modelId))}
       ${vmDDButton('motion', i, vmDDPoolName(VM.motions, main.id), 0)}
-      <button data-vmadd="${i}" title="添加行">＋</button>
       <button class="vmaddmo" data-vmaddmo="${i}" title="添加 VMD">+VMD</button>
+      <button data-vmadd="${i}" title="添加行">＋</button>
       <button class="vmdel" data-vmdel="${i}" title="删除行">−</button>
     </div>`;
     r.motions.slice(1).forEach((a,j)=>{
@@ -6990,6 +7303,8 @@ function vmRenderMgr(){
     const p = b.dataset.vmdelmo.split('-').map(Number);
     vmDelArm(p[0], p[1]);
   });
+  // 标签与已加载模型一一对应，槽位变了就刷新标签
+  if(typeof renderNormTabs === 'function') renderNormTabs();
 }
 function vmOpenMgr(){ vmRenderMgr(); }
 function vmLoadRole(f){ return vmAddModel(f, 0); }
@@ -7002,11 +7317,12 @@ async function loadModel(path){
   const seq = ++_loadSeq;     // 本次加载的序号，后面任何一步发现变了就放弃
   const f = S.files.find(x=>x.path===path);
   if(!f) return;
+  normUpsert('model', f);        // 可加载模型：直接替换「模型」槽，不堆标签
   if(f.size === '0 B'){          // 空文件：直接提示，别让它走到加载器报脚本错误
     if(OBJ) clearModel();
     $('#vTitle').textContent = f.name;
     $('#vBadge').classList.remove('show');
-    $('#vFoot').innerHTML = '';
+    setNormalFoot('');
     setHint('这个文件是空的', `${esc(f.name)} · 0 字节`);
     return;
   }
@@ -7030,7 +7346,7 @@ async function loadModel(path){
   setHint(`正在加载 ${f.name} …`, '');
   $('#vBadge').classList.remove('show');
   clearModel();
-  $('#vFoot').innerHTML = '';
+  setNormalFoot('');
   _faceOrig = null;
   _composed = null;
   _modelInner = path;
@@ -7178,10 +7494,45 @@ async function loadModel(path){
   }catch(e){ onErr(e); }
 }
 
-function renderViewFoot(f, stats){
-  const sibs = S.files.filter(x=>x.is_image &&
-    (x.path.includes('/') ? x.path.slice(0,x.path.lastIndexOf('/')) : '') ===
-    (f.path.includes('/') ? f.path.slice(0,f.path.lastIndexOf('/')) : ''));
+/* 从已加载模型的材质里取出真正引用的贴图文件名（贴图 URL 带 rel 参数） */
+function normUsedTex(viewObj, files){
+  const names = new Set();
+  const keys = ['map','emissiveMap','normalMap','alphaMap','aoMap','bumpMap',
+                'displacementMap','lightMap','envMap','roughnessMap','metalnessMap'];
+  if(viewObj) viewObj.traverse(o=>{
+    if(!o.material) return;
+    (Array.isArray(o.material) ? o.material : [o.material]).forEach(m=>{
+      if(!m) return;
+      keys.forEach(k=>{
+        const t = m[k]; if(!t) return;
+        let src = t.image && (t.image.src || t.image.currentSrc);
+        if(!src && t.source && t.source.data && t.source.data.src) src = t.source.data.src;
+        if(!src) return;
+        try{
+          const rel = new URL(src, location.href).searchParams.get('rel');
+          if(rel) names.add(decodeURIComponent(rel).replace(/\\/g,'/').split('/').pop().toLowerCase());
+        }catch(e){}
+      });
+    });
+  });
+  if(!names.size) return null;
+  return files.filter(x=>x.is_image && names.has(String(x.name || '').toLowerCase()));
+}
+function renderViewFoot(f, stats, obj, opts){
+  const viewObj = obj || OBJ;   // VMD 模型标签复用这套面板时，按钮作用于那个模型
+  opts = opts || {};
+  const files = opts.files || S.files;
+  const arc = opts.arc || S.cur;
+  const pwd = (opts.pwd !== undefined ? opts.pwd : S.pwd);
+  const fdir = f.path.includes('/') ? f.path.slice(0, f.path.lastIndexOf('/')) : '';
+  // 模型在包根目录时，子目录（tex/ 等）里的图片也算；否则只取模型目录及子目录
+  const sibs = files.filter(x=>x.is_image && (()=>{
+    const d = x.path.includes('/') ? x.path.slice(0, x.path.lastIndexOf('/')) : '';
+    return !fdir || d === fdir || d.startsWith(fdir + '/');
+  })());
+  const used = normUsedTex(viewObj, files);
+  const texList = (used && used.length) ? used : sibs;
+  const texLabel = (used && used.length) ? '模型贴图' : '同目录贴图';
 
   // 外部程序入口：和 PMXEditor 同一个位置（第一个按钮）。配置了 .pmx 就用那个程序，
   // 没配则退回内置的 PMXEditor 路径。
@@ -7213,20 +7564,20 @@ function renderViewFoot(f, stats){
     ${stats.missing ? `<div class="k">贴图</div><div class="v" style="color:#c2410c">${stats.missing} 个材质无贴图</div>` : ''}
   </div>`;
 
-  if(sibs.length){
-    h += `<div class="vlabel">同目录贴图（${sibs.length}）</div><div class="tgrid">`;
-    h += sibs.slice(0,48).map(s=>{
-      const b = `path=${enc(S.cur)}&inner=${enc(s.path)}&password=${enc(S.pwd)}&v=${S.coverVer||0}`;
+  if(texList.length){
+    h += `<div class="vlabel">${texLabel}（${texList.length}）</div><div class="tgrid">`;
+    h += texList.slice(0,48).map(s=>{
+      const b = `path=${enc(arc)}&inner=${enc(s.path)}&password=${enc(pwd)}&v=${S.coverVer||0}`;
       return `<div class="t" data-lb="${esc(s.path)}"><img loading="lazy" src="/api/thumb?${b}"
         onerror="this.style.visibility='hidden'"></div>`;
     }).join('');
     h += `</div>`;
   }
-  $('#vFoot').innerHTML = h;
+  setNormalFoot(h);
 
   if($('#vOpenExt')) $('#vOpenExt').onclick = ()=>openExternal(f);
   if(f.is_pmx && $('#vEdit')) $('#vEdit').onclick = ()=>openEditor(f.path);
-  $('#vReset').onclick = ()=>{ if(OBJ) fitCamera(OBJ); };
+  $('#vReset').onclick = ()=>{ if(viewObj) fitCamera(viewObj); };
   $('#vSpin').onclick = ev=>{
     CTL.autoRotate = !CTL.autoRotate;
     CTL.autoRotateSpeed = 1.6;
@@ -7253,9 +7604,9 @@ function renderViewFoot(f, stats){
       if(OBJ) OBJ.userData._expoFixed = false;
       return;
     }
-    if(OBJ){
-      const e = autoExposure(OBJ);
-      if(e != null){ R.toneMappingExposure = e; OBJ.userData._expoFixed = true; }
+    if(viewObj){
+      const e = autoExposure(viewObj);
+      if(e != null){ R.toneMappingExposure = e; viewObj.userData._expoFixed = true; }
     }
     if(SC && CAM) R.render(SC, CAM);
   };
